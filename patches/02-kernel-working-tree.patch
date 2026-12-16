@@ -1,0 +1,155 @@
+diff --git a/arch/arm64/configs/defconfig b/arch/arm64/configs/defconfig
+index 394c4411518a..f8419812199d 100644
+--- a/arch/arm64/configs/defconfig
++++ b/arch/arm64/configs/defconfig
+@@ -1096,3 +1096,7 @@ CONFIG_DEBUG_KERNEL=y
+ # CONFIG_DEBUG_PREEMPT is not set
+ # CONFIG_FTRACE is not set
+ CONFIG_MEMTEST=y
++CONFIG_KPROBES=y
++CONFIG_EXT4_FS=y
++CONFIG_KSU=y
++CONFIG_KSU_KPROBES_HOOK=y
+diff --git a/arch/arm64/configs/vendor/debugfs.config b/arch/arm64/configs/vendor/debugfs.config
+index d13694029b61..8f95dd5c9a85 100644
+--- a/arch/arm64/configs/vendor/debugfs.config
++++ b/arch/arm64/configs/vendor/debugfs.config
+@@ -1,4 +1,7 @@
+ CONFIG_CMA_DEBUGFS=n
+ CONFIG_PAGE_OWNER=n
+ CONFIG_PAGE_PINNER=n
+-CONFIG_DEBUG_FS=n
++CONFIG_DEBUG_FS=y
++CONFIG_DEBUG_FS_ALLOW_ALL=y
++# CONFIG_DEBUG_FS_DISALLOW_MOUNT is not set
++# CONFIG_DEBUG_FS_ALLOW_NONE is not set
+diff --git a/arch/arm64/configs/vendor/mayfly_GKI.config b/arch/arm64/configs/vendor/mayfly_GKI.config
+index 9a6f0783293d..fad6a0f81151 100644
+--- a/arch/arm64/configs/vendor/mayfly_GKI.config
++++ b/arch/arm64/configs/vendor/mayfly_GKI.config
+@@ -8,3 +8,4 @@
+ CONFIG_BQ_FG_UPDATE=y
+ CONFIG_MI_CHARGER_M81=y
+ CONFIG_MI_THERMAL_MULTI_CHARGE=y
++CONFIG_QCOM_DMABUF_HEAPS_SYSTEM_UNCACHED=y
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index dcecc9f6e33f..8cae523c94c2 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -235,4 +235,5 @@ source "drivers/interconnect/Kconfig"
+ source "drivers/counter/Kconfig"
+ 
+ source "drivers/most/Kconfig"
++source "drivers/kernelsu/Kconfig"
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 576228037718..4e218bf0333b 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -189,3 +189,5 @@ obj-$(CONFIG_GNSS)		+= gnss/
+ obj-$(CONFIG_INTERCONNECT)	+= interconnect/
+ obj-$(CONFIG_COUNTER)		+= counter/
+ obj-$(CONFIG_MOST)		+= most/
++
++obj-$(CONFIG_KSU) += kernelsu/
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index 77a39c4ccc58..d1abe022be74 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -1585,6 +1585,29 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
+ 	 */
+ 	msleep(200);
+ 
++	/*
++	 * The max FCC is read in parse_dt before the charger firmware is
++	 * guaranteed to be up. Re-read it now that the subsystem is up so
++	 * thermal_fcc_ua doesn't stay 0.
++	 */
++	{
++		struct psy_state *bst = &bcdev->psy_list[PSY_TYPE_BATTERY];
++		int i;
++
++		for (i = 0; i < 3; i++) {
++			rc = read_property_id(bcdev, bst, BATT_CHG_CTRL_LIM_MAX);
++			if (!rc && bst->prop[BATT_CHG_CTRL_LIM_MAX])
++				break;
++			msleep(100);
++		}
++		if (!rc && bst->prop[BATT_CHG_CTRL_LIM_MAX]) {
++			bcdev->thermal_fcc_ua = bst->prop[BATT_CHG_CTRL_LIM_MAX];
++			if (bcdev->thermal_levels)
++				bcdev->thermal_levels[0] = bcdev->thermal_fcc_ua;
++			pr_info("Re-read max FCC: %u\n", bcdev->thermal_fcc_ua);
++		}
++	}
++
+ 	if (bcdev->last_fcc_ua) {
+ 		rc = __battery_psy_set_charge_current(bcdev,
+ 				bcdev->last_fcc_ua);
+@@ -2317,7 +2340,8 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
+ 		 * onwards is for thermal mitigation charging currents.
+ 		 */
+ 
+-		bcdev->thermal_levels[0] = pst->prop[BATT_CHG_CTRL_LIM_MAX];
++		if (pst->prop[BATT_CHG_CTRL_LIM_MAX])
++			bcdev->thermal_levels[0] = pst->prop[BATT_CHG_CTRL_LIM_MAX];
+ 
+ 		rc = of_property_read_u32_array(node, "qcom,thermal-mitigation",
+ 					&bcdev->thermal_levels[1], len);
+@@ -2328,7 +2352,8 @@ static int battery_chg_parse_dt(struct battery_chg_dev *bcdev)
+ 	}
+ 
+ 	bcdev->num_thermal_levels = MAX_THERMAL_LEVEL;
+-	bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
++	if (pst->prop[BATT_CHG_CTRL_LIM_MAX])
++		bcdev->thermal_fcc_ua = pst->prop[BATT_CHG_CTRL_LIM_MAX];
+ 
+ 	bcdev->support_2s_charging  = of_property_read_bool(node, "mi,support-2s-charging");
+ 	bcdev->support_dual_panel = of_property_read_bool(node, "mi,support-dual-panel");
+diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
+index fecb54c13d33..6e8c42b457b8 100644
+--- a/drivers/soc/qcom/fsa4480-i2c.c
++++ b/drivers/soc/qcom/fsa4480-i2c.c
+@@ -752,7 +752,7 @@ static int fsa4480_probe(struct i2c_client *i2c,
+ 
+ #if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
+ 	rc = of_property_read_u32(fsa_priv->dev->of_node,
+-			"qcom,use-power-supply", &use_powersupply);
++			"qcom,use-power-supply-mode", &use_powersupply);
+ 	if (rc || use_powersupply == 2) {
+ 		fsa_priv->use_powersupply = 2;
+ 		rc = battmngr_notifier_register(&fsa_priv->nb);
+@@ -781,7 +781,7 @@ static int fsa4480_probe(struct i2c_client *i2c,
+ 	} else {
+ 		dev_dbg(fsa_priv->dev,
+ 			"%s: Looking up %s property failed or disabled\n",
+-			__func__, "qcom,use-power-supply");
++			__func__, "qcom,use-power-supply-mode");
+ 
+ 		fsa_priv->use_powersupply = 0;
+ 		rc = register_ucsi_glink_notifier(&fsa_priv->nb);
+diff --git a/modules.list.msm.waipio b/modules.list.msm.waipio
+index 37f0921dfef0..2d90c7d1b903 100644
+--- a/modules.list.msm.waipio
++++ b/modules.list.msm.waipio
+@@ -1,3 +1,5 @@
++debug-regulator.ko
++qti-regmap-debugfs.ko
+ gh_virt_wdt.ko
+ qcom_wdt_core.ko
+ qcom_cpu_vendor_hooks.ko
+@@ -43,6 +45,7 @@ mem_buf.ko
+ mem-hooks.ko
+ memory_dump_v2.ko
+ minidump.ko
++qcom_ipc_logging.ko
+ msm_dma_iommu_mapping.ko
+ pinctrl-waipio.ko
+ qnoc-waipio.ko
+diff --git a/drivers/kernelsu b/drivers/kernelsu
+new file mode 120000
+index 0000000..9e51d0d62734da64fbbd790d6ba5da0990562f8a
+--- /dev/null
++++ b/drivers/kernelsu
+@@ -0,0 +1 @@
++../KernelSU/kernel
